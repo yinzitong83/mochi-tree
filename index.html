@@ -105,6 +105,34 @@
       transform: translate3d(-50%, 0, 0) scaleX(1);
     }
 
+    /* Gesture hint toast (added): visible text feedback for hand tracking */
+    #gestureToast {
+      position: fixed;
+      left: 50%;
+      bottom: 96px;
+      transform: translate3d(-50%, 14px, 0);
+      max-width: min(78vw, 520px);
+      padding: 12px 20px;
+      border-radius: 16px;
+      background: rgba(16, 20, 24, 0.82);
+      border: 1px solid rgba(248, 206, 70, 0.35);
+      box-shadow: 0 10px 34px rgba(0, 0, 0, 0.45);
+      color: #f4f1e8;
+      font: 500 14px/1.55 "Noto Sans SC", "Segoe UI", sans-serif;
+      text-align: center;
+      letter-spacing: 0.2px;
+      opacity: 0;
+      pointer-events: none;
+      z-index: 60;
+      transition: opacity 0.3s ease, transform 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+      backdrop-filter: blur(14px);
+    }
+
+    #gestureToast.visible {
+      opacity: 1;
+      transform: translate3d(-50%, 0, 0);
+    }
+
     /* Zen Auto-Dim on Idle */
     #installationIsland,
     #topRightIcons,
@@ -1146,6 +1174,20 @@
       width: 100%;
       height: 100%;
       display: block;
+      position: relative;
+      z-index: 2;
+    }
+
+    /* live camera preview inside the hand HUD (added) */
+    #webcamVideo {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+      opacity: 0.5;
+      z-index: 1;
     }
 
     /* =========================================================================
@@ -1816,6 +1858,23 @@
         auraTimer = setTimeout(() => {
           auraEl.classList.remove('visible');
         }, 850);
+      }
+
+      // Visible text feedback for hand tracking (added)
+      let gestureToastEl = null;
+      let gestureToastTimer = null;
+      function showGestureToast(msg, ms) {
+        if (!gestureToastEl) {
+          gestureToastEl = document.createElement('div');
+          gestureToastEl.id = 'gestureToast';
+          document.body.appendChild(gestureToastEl);
+        }
+        gestureToastEl.textContent = msg;
+        gestureToastEl.classList.add('visible');
+        if (gestureToastTimer) clearTimeout(gestureToastTimer);
+        gestureToastTimer = setTimeout(() => {
+          gestureToastEl.classList.remove('visible');
+        }, ms || 5200);
       }
 
       // =========================================================================
@@ -4652,23 +4711,41 @@
           return;
         }
 
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof window.Hands !== 'function') return;
+        if (!window.isSecureContext) {
+          showGestureToast('手势需要 https 打开：请访问 yinzitong83.github.io/mochi-tree（本地双击的 html 文件不行）');
+          return;
+        }
+        if (typeof window.Hands !== 'function') {
+          showGestureToast('手势模型没加载出来：检查网络后刷新页面（模型来自 CDN）');
+          return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          showGestureToast('这个浏览器不支持摄像头调用，请换 Edge / Chrome');
+          return;
+        }
 
         try {
           camStream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 } });
           webcamVideo.srcObject = camStream;
           await webcamVideo.play();
+          // keep the camera preview visible (hidden videos can stop producing frames)
+          try {
+            webcamVideo.removeAttribute('hidden');
+            webcamVideo.style.display = 'block';
+            if (webcamVideo.parentElement !== handHud) handHud.appendChild(webcamVideo);
+          } catch (_) {}
 
           if (!mpHands) {
             mpHands = new window.Hands({
               locateFile: (file) => `https://fastly.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`
             });
-            mpHands.setOptions({ maxNumHands: 1, modelComplexity: 0, minDetectionConfidence: 0.55, minTrackingConfidence: 0.55 });
+            mpHands.setOptions({ maxNumHands: 1, modelComplexity: 0, minDetectionConfidence: 0.4, minTrackingConfidence: 0.4 });
             mpHands.onResults((res) => {
               hudCtx.clearRect(0, 0, handHudCanvas.width, handHudCanvas.height);
               const lms = res && res.multiHandLandmarks;
               if (!lms || !lms.length) return;
               const lm = lms[0];
+              window.__lastHandAt = Date.now();
               hudCtx.fillStyle = '#f8ce46';
               lm.forEach((pt) => {
                 hudCtx.beginPath();
@@ -4677,27 +4754,61 @@
               });
               state.pointerNormX = ((1 - lm[8].x) - 0.5) * 2;
               state.pointerNormY = -(lm[8].y - 0.5) * 2;
-              const openSpan = Math.hypot(lm[8].x - lm[0].x, lm[8].y - lm[0].y);
-              if (openSpan > 0.36 && state.spatialMode === 'tree') setSpatialMode('nebula');
-              else if (openSpan < 0.19 && state.spatialMode === 'nebula') setSpatialMode('tree');
+              // Finger-count based gesture (distance independent), replaces the old span threshold
+              const d = (a, b) => Math.hypot(lm[a].x - lm[b].x, lm[a].y - lm[b].y);
+              let ext = 0;
+              [[8, 5], [12, 9], [16, 13], [20, 17]].forEach((pair) => {
+                if (d(0, pair[0]) > d(0, pair[1]) * 1.15) ext += 1;
+              });
+              if (ext >= 4 && state.spatialMode === 'tree') setSpatialMode('nebula');
+              else if (ext <= 1 && state.spatialMode === 'nebula') setSpatialMode('tree');
+              hudCtx.fillStyle = 'rgba(248,206,70,0.95)';
+              hudCtx.font = '600 11px "Segoe UI", sans-serif';
+              hudCtx.fillText((ext >= 4 ? '张开 ' : ext <= 1 ? '握拳 ' : '半张 ') + ext + '/4', 6, 14);
             });
           }
 
           state.gestureEnabled = true;
           gestureBtn.classList.add('active');
           handHud.classList.add('visible');
+          window.__lastHandAt = Date.now();
+          if (window.__handWatch) clearInterval(window.__handWatch);
+          window.__handWatch = setInterval(() => {
+            if (!state.gestureEnabled) { clearInterval(window.__handWatch); return; }
+            if (Date.now() - (window.__lastHandAt || 0) > 6000) {
+              showGestureToast('还没识别到手：把手掌放进画面中央、离镜头近一点、光线亮一些（小窗里能看到手就对了）', 6000);
+              window.__lastHandAt = Date.now();
+            }
+          }, 3000);
+
+          // feed MediaPipe from a canvas copy of the video: reliable even if the video element is not painted
+          const frameCanvas = document.createElement('canvas');
+          frameCanvas.width = 320;
+          frameCanvas.height = 240;
+          const frameCtx = frameCanvas.getContext('2d');
 
           const loop = async () => {
             if (!state.gestureEnabled) return;
-            if (webcamVideo.readyState >= 2 && !busyFrame) {
+            if (webcamVideo.readyState >= 2 && webcamVideo.videoWidth && !busyFrame) {
               busyFrame = true;
-              try { await mpHands.send({ image: webcamVideo }); } catch (_) {}
+              try {
+                frameCtx.drawImage(webcamVideo, 0, 0, frameCanvas.width, frameCanvas.height);
+                await mpHands.send({ image: frameCanvas });
+              } catch (_) {}
               busyFrame = false;
             }
             gestureRaf = requestAnimationFrame(loop);
           };
           gestureRaf = requestAnimationFrame(loop);
-        } catch (_) {}
+          showGestureToast('摄像头已开启：手举到镜头前 40~70cm，食指左右移动看视角跟随；张开五指切星云，握拳回圣诞树', 7000);
+        } catch (err) {
+          const name = (err && err.name) || 'UnknownError';
+          let tip = '摄像头打不开（' + name + '）';
+          if (name === 'NotAllowedError') tip = '摄像头权限被拒绝了：点地址栏左侧的锁/摄像头图标，把「摄像头」改成允许，再点手掌图标';
+          else if (name === 'NotFoundError') tip = '没找到摄像头设备，检查是不是被禁用或没插';
+          else if (name === 'NotReadableError') tip = '摄像头被别的程序占用（微信、会议软件），关掉它们再试';
+          showGestureToast(tip, 8000);
+        }
       });
 
       // =========================================================================
